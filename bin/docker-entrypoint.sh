@@ -1,7 +1,26 @@
 #!/bin/bash
 set -x
-# Add users
+
+echo "=== SteamVR Container Starting ==="
+
+# Add users (both legacy and auth systems)
+echo "Creating users..."
 bash /usr/bin/create-users.sh
+
+# Set up games directory with proper permissions
+if [ -d /workspace/games ]; then
+    echo "Setting up games directory permissions..."
+    # Find the first user from createusers.txt if it exists
+    if [ -f /root/createusers.txt ]; then
+        MAIN_USER=$(head -n1 /root/createusers.txt | cut -d: -f1)
+        if [ -n "$MAIN_USER" ] && id "$MAIN_USER" &>/dev/null; then
+            chown -R "$MAIN_USER:$MAIN_USER" /workspace/games
+            chmod -R 755 /workspace/games
+            echo "Games directory owned by $MAIN_USER"
+        fi
+    fi
+fi
+
 NV_VER=$(nvidia-smi --version | head -n 1 | awk '{ print $NF }')
 # Clone Static Homedir
 cd /tmp && wget https://download.nvidia.com/XFree86/Linux-x86_64/${NV_VER}/NVIDIA-Linux-x86_64-${NV_VER}.run && \
@@ -84,5 +103,7 @@ echo "export QT_XKB_CONFIG_ROOT=/usr/share/X11/locale" >> /etc/profile
 
 #chmod 777 /dev/input/by-id/*Microsoft*
 #service dbus start
+
+echo "=== Container initialization complete ==="
 
 exec "$@"

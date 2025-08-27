@@ -8,31 +8,53 @@ RUN apt update
 RUN apt -y install wget
 
 RUN install -d -m 0755 /etc/apt/keyrings
-#RUN wget -q https://packages.mozilla.org/apt/repo-signing-key.gpg -O- | tee /etc/apt/keyrings/packages.mozilla.org.asc > /dev/null
-#RUN echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" | tee -a /etc/apt/sources.list.d/mozilla.list > /dev/null
+# Mozilla PPA setup - FIXED: Uncommented and properly configured
+RUN wget -q https://packages.mozilla.org/apt/repo-signing-key.gpg -O- | tee /etc/apt/keyrings/packages.mozilla.org.asc > /dev/null
+RUN echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" | tee -a /etc/apt/sources.list.d/mozilla.list > /dev/null
 RUN apt-get -y update
 RUN apt-get -yy upgrade
 RUN apt -y remove firefox
 
 ENV BUILD_DEPS="git git-lfs autoconf pkg-config libssl-dev libpam0g-dev \
     libx11-dev libxfixes-dev libxrandr-dev nasm xsltproc flex \
-    bison libxml2-dev dpkg-dev libcap-dev libxkbfile-dev"
+    bison libxml2-dev dpkg-dev libcap-dev libxkbfile-dev libfuse3-dev \
+    xserver-xorg-dev"
 RUN apt-get -yy install  sudo apt-utils software-properties-common $BUILD_DEPS
 
-# Build XRDP
+# Build XRDP from source for compatibility
 
 WORKDIR /tmp
 RUN apt-get source pipewire
 RUN apt-get build-dep -yy pipewire
 RUN cd $(find . -maxdepth 1 -type d -name "*pipewire*" | head -1) && dpkg-buildpackage -rfakeroot -uc -b
 WORKDIR /tmp
+
+# Remove existing XRDP packages to avoid conflicts
+RUN apt remove -y xrdp xorgxrdp || true
+
+# Build XRDP from source
 RUN git clone --branch devel --recursive https://github.com/neutrinolabs/xrdp.git
 WORKDIR /tmp/xrdp
+RUN ./bootstrap
+RUN ./configure --enable-fuse --enable-jpeg --enable-rfxcodec
+RUN make
+RUN make install
+# Ensure config files are created
+RUN mkdir -p /etc/xrdp && \
+    if [ -f instfiles/xrdp.ini ]; then cp instfiles/xrdp.ini /etc/xrdp/; fi && \
+    if [ -f instfiles/sesman.ini ]; then cp instfiles/sesman.ini /etc/xrdp/; fi && \
+    if [ -f instfiles/xrdp_keyboard.ini ]; then cp instfiles/xrdp_keyboard.ini /etc/xrdp/; fi
+WORKDIR /tmp
+
+# Build xorgxrdp from source  
+RUN git clone --recursive https://github.com/neutrinolabs/xorgxrdp.git
+WORKDIR /tmp/xorgxrdp
 RUN ./bootstrap
 RUN ./configure
 RUN make
 RUN make install
 WORKDIR /tmp
+
 RUN  apt -yy install libpipewire-0.3-dev
 RUN git clone --recursive https://github.com/neutrinolabs/pipewire-module-xrdp.git
 WORKDIR /tmp/pipewire-module-xrdp
@@ -47,7 +69,7 @@ WORKDIR /tmp/btop
 RUN gmake PREFIX=/usr 
 
 
-FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+FROM nvidia/cuda:13.0.0-runtime-ubuntu24.04
 ENV TZ=America/Los_Angeles
 ENV DEBIAN_FRONTEND noninteractive
 ENV DBUS_SESSION_BUS_ADDRESS=/dev/null
@@ -68,7 +90,10 @@ RUN apt -y full-upgrade && apt-get install -y \
   kmod \
   less \
   locales \
-  nvidia-prime \
+  nfs-common \
+  nvidia-driver-580 \
+  nvidia-utils-580 \
+  xserver-xorg-video-nvidia-580 \
   openssh-server \
   pipewire \
   software-properties-common \
@@ -91,9 +116,7 @@ RUN apt -y full-upgrade && apt-get install -y \
   xfce4-taskmanager \
   xfce4-terminal \
   xfce4-xkb-plugin \
-  xorgxrdp \
   xprintidle \
-  xrdp \
   zstd \
   nvidia-cuda-toolkit \
   $ADDITIONAL_PACKAGES && \
@@ -106,12 +129,34 @@ RUN apt-get update \
 
 RUN curl -s http://repo.steampowered.com/steam/archive/stable/steam.gpg | gpg --dearmor -o /usr/share/keyrings/steam.gpg > /dev/null
 RUN echo deb [arch=amd64 signed-by=/usr/share/keyrings/steam.gpg] http://repo.steampowered.com/steam/ stable steam | tee /etc/apt/sources.list.d/steam.list
+
+# FIXED: Firefox PPA setup - proper order and configuration
+# First, remove any existing Firefox installations and snap packages
+RUN apt remove -y firefox firefox-esr && \
+    snap remove firefox 2>/dev/null || true
+
+# Set up Mozilla PPA preferences BEFORE adding the PPA
 COPY mozilla-firefox /etc/apt/preferences.d/mozilla-firefox
-RUN add-apt-repository ppa:mozillateam/ppa
+
+# Add Mozilla Team PPA
+RUN add-apt-repository ppa:mozillateam/ppa -y
+
+# Update package lists after adding PPA
 RUN apt update
-RUN apt -y install firefox
+
+# Install Firefox from PPA with explicit preference
+RUN apt install -y firefox --no-install-recommends
+
+# Verify Firefox installation and create symlinks if needed
+RUN which firefox || ln -sf /usr/bin/firefox /usr/local/bin/firefox
+
 COPY --from=builder /tmp/btop/bin/btop /usr/bin/btop
 COPY --from=builder /tmp/so/libpipewire-module-xrdp.so /var/lib/xrdp-pipewire-installer
+# Copy XRDP binaries and configs from builder
+COPY --from=builder /usr/local/sbin/xrdp /usr/local/sbin/xrdp
+COPY --from=builder /usr/local/sbin/xrdp-sesman /usr/local/sbin/xrdp-sesman
+COPY --from=builder /usr/local/bin/xrdp-* /usr/local/bin/
+COPY --from=builder /etc/xrdp/ /etc/xrdp/
 ADD bin /usr/bin
 ADD etc /etc
 ADD autostart /etc/xdg/autostart
@@ -120,7 +165,7 @@ ADD autostart /etc/xdg/autostart
 RUN mkdir -p /var/run/dbus && \
   cp /etc/X11/xrdp/xorg.conf /etc/X11 && \
   sed -i "s/console/anybody/g" /etc/X11/Xwrapper.config && \
-  sed -i "s/xrdp\/xorg/xorg/g" /etc/xrdp/sesman.ini && \
+  if [ -f /etc/xrdp/sesman.ini ]; then sed -i "s/xrdp\/xorg/xorg/g" /etc/xrdp/sesman.ini; fi && \
   locale-gen en_US.UTF-8 && \
   echo 'export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/user/$UID/pw-dbus-session"' > /etc/skel/.Xsession && \
   echo 'export XDG_RUNTIME_DIR="/run/user/$UID"' >> /etc/skel/.Xsession && \
@@ -157,6 +202,12 @@ RUN apt -y install blueman libldacbt-abr2 libldacbt-enc2 libspa-0.2-bluetooth pu
 
 WORKDIR /workspace
 
+# Add Firefox verification and debugging info
+RUN echo "Firefox installation verification:" && \
+    firefox --version && \
+    which firefox && \
+    ls -la /usr/bin/firefox* && \
+    apt list --installed | grep firefox
 
 # Docker config
 VOLUME ["/etc/ssh","/home"]
